@@ -1,0 +1,23 @@
+# =============================================================================
+# SENTINEL Custom Suricata Rules (Phase 2)
+# Rule SID Range: 9000001 - 9000999 (local custom rules)
+# =============================================================================
+
+# SID 9000001: Simulated TCP SYN Port Scan / High-Frequency SYN Activity
+# Detects >= 10 TCP SYN-only packets from the same source IP within 5 seconds
+# targeting $HOME_NET. Uses `threshold:type both` so it alerts once per window
+# once the threshold is crossed instead of flooding the log on every probe.
+alert tcp any any -> $HOME_NET any (msg:"SENTINEL Possible TCP SYN Port Scan"; flags:S; threshold:type both, track by_src, count 10, seconds 5; classtype:attempted-recon; sid:9000001; rev:1;)
+
+# SID 9000002: High-Rate Repeated SYN Traffic (Potential SYN Flood)
+# Detects >= 25 TCP SYN-only packets from the same source IP within 2 seconds.
+# Higher rate threshold distinguishes rapid SYN floods from slower scans.
+alert tcp any any -> $HOME_NET any (msg:"SENTINEL High-Rate Repeated SYN Traffic"; flags:S; threshold:type both, track by_src, count 25, seconds 2; classtype:attempted-dos; sid:9000002; rev:1;)
+
+# SID 9000003: Cleartext Telnet Service Probe (Port 23)
+# Detects connection initiation attempts to legacy unencrypted Telnet (TCP/23).
+alert tcp any any -> $HOME_NET 23 (msg:"SENTINEL Cleartext Telnet Connection Attempt"; flags:S; threshold:type limit, track by_src, count 1, seconds 60; classtype:policy-violation; sid:9000003; rev:1;)
+
+# SID 9000004: Rapid Connection Burst to Application Port 8080
+# Detects >= 25 SYN packets from one source IP to TCP/8080 within 3 seconds.
+alert tcp any any -> $HOME_NET 8080 (msg:"SENTINEL Rapid Connection Burst on Port 8080"; flags:S; threshold:type both, track by_src, count 25, seconds 3; classtype:misc-activity; sid:9000004; rev:1;)
