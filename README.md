@@ -19,6 +19,7 @@
 ```text
 SENTINEL/
 ├── notebooks/
+│   ├── SENTINEL_Master_Colab.ipynb  # Unified single-runtime Colab notebook (Phases 1-10)
 │   ├── 01_environment_setup.ipynb
 │   ├── 02_traffic_generation.ipynb
 │   ├── 03_suricata_detection.ipynb
@@ -51,7 +52,12 @@ SENTINEL/
 
 ---
 
-## Running in Google Colab (Execution Order)
+## Running in Google Colab
+
+### Option A — Single Unified Notebook (Recommended)
+Open [notebooks/SENTINEL_Master_Colab.ipynb](notebooks/SENTINEL_Master_Colab.ipynb) in Google Colab (`Runtime -> Change runtime type -> CPU`) and run **Cells 1–11** in order. It clones the repository, installs Suricata and dependencies, runs all detection/ML/correlation phases, executes the 12 acceptance tests, and launches the embedded FastAPI + Streamlit dashboard in one shared runtime.
+
+### Option B — Modular Phase-by-Phase Notebooks (Execution Order)
 
 1. Run `notebooks/01_environment_setup.ipynb` — installs Suricata + Python dependencies and sets up `/content/SENTINEL` and `/tmp/sentinel_runtime`.
 2. Run `notebooks/02_traffic_generation.ipynb` — generates controlled synthetic Scapy PCAP scenarios.
