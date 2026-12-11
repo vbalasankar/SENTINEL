@@ -1,5 +1,3 @@
-"""ML training, evaluation, inference, alert correlation, and risk scoring (Phases 5 & 6)."""
-
 from sentinel.analytics.correlator import IncidentCorrelator, normalize_correlation_category
 from sentinel.analytics.ml_pipeline import (
     MLInferenceError,

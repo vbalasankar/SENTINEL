@@ -1,5 +1,3 @@
-"""End-to-end SENTINEL processing pipeline orchestrating ingestion, detection, correlation, and storage."""
-
 from __future__ import annotations
 
 import time
@@ -8,7 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 from sentinel.analytics.correlator import IncidentCorrelator
 from sentinel.core.config import SentinelConfig
-from sentinel.core.schemas import AuthEvent, Incident, NormalizedEvent, StandardAlert
+from sentinel.core.schemas import AuthEvent, NormalizedEvent, StandardAlert
 from sentinel.core.store import SentinelStore
 from sentinel.detection.behavioral import (
     BehavioralDetector,
@@ -22,8 +20,6 @@ from sentinel.ingestion.eve_parser import EveProcessor, normalized_event_to_aler
 
 
 class SentinelPipeline:
-    """Coordinates PCAP/EVE ingestion, multi-engine detection, correlation, and bounded state."""
-
     def __init__(
         self,
         config: Optional[SentinelConfig] = None,
@@ -37,21 +33,13 @@ class SentinelPipeline:
         self.evaluated_methods: Set[str] = evaluated_methods or {"signature", "behavioral"}
         self.eve_processor = EveProcessor(dedup_cache_size=max(50000, self.config.max_events_in_memory))
         self.behavioral_detector = BehavioralDetector(self.config)
-        self.correlator = IncidentCorrelator(
-            config=self.config,
-            evaluated_methods=self.evaluated_methods,
-        )
+        self.correlator = IncidentCorrelator(config=self.config, evaluated_methods=self.evaluated_methods)
 
     def set_baseline_from_events(self, benign_events: Iterable[NormalizedEvent]) -> TrafficBaseline:
-        """Compute and cache a benign TrafficBaseline for behavioral anomaly detection."""
-        self.baseline = compute_traffic_baseline(
-            benign_events,
-            window_seconds=self.config.anomaly_window_seconds,
-        )
+        self.baseline = compute_traffic_baseline(benign_events, window_seconds=self.config.anomaly_window_seconds)
         return self.baseline
 
     def reset(self) -> None:
-        """Clear all stored events, alerts, incidents, and correlator/dedup state."""
         self.store.reset()
         self.eve_processor.reset_dedup_cache()
         self.correlator.clear()
@@ -64,59 +52,48 @@ class SentinelPipeline:
         include_behavioral: bool = True,
         auth_events: Optional[Iterable[AuthEvent]] = None,
     ) -> Dict[str, Any]:
-        """Ingest an EVE JSON file through normalization, detection, correlation, and storage."""
         t0 = time.perf_counter()
-        events, proc_stats = self.eve_processor.process_file(
+        evs, st = self.eve_processor.process_file(
             eve_path=Path(eve_path),
             max_events=self.config.max_events_in_memory,
             deduplicate=True,
         )
 
-        active_methods: Set[str] = set()
-        alerts: List[StandardAlert] = []
+        mths: Set[str] = set()
+        als: List[StandardAlert] = []
 
         if include_signature:
-            active_methods.add("signature")
-            for ev in events:
-                sig_alert = normalized_event_to_alert(ev)
-                if sig_alert is not None:
-                    alerts.append(sig_alert)
+            mths.add("signature")
+            for ev in evs:
+                al = normalized_event_to_alert(ev)
+                if al is not None:
+                    als.append(al)
 
         if include_behavioral:
-            active_methods.add("behavioral")
-            alerts.extend(
-                self.behavioral_detector.analyze(
-                    events,
-                    auth_events=auth_events,
-                    baseline=self.baseline,
-                )
-            )
+            mths.add("behavioral")
+            als.extend(self.behavioral_detector.analyze(evs, auth_events=auth_events, baseline=self.baseline))
 
-        self.correlator.evaluated_methods = active_methods
-        incidents = self.correlator.correlate(alerts)
+        self.correlator.evaluated_methods = mths
+        incs = self.correlator.correlate(als)
 
-        added_events = self.store.add_events(events)
-        added_alerts = self.store.add_alerts(alerts)
-        self.store.upsert_incidents(incidents)
+        add_ev = self.store.add_events(evs)
+        add_al = self.store.add_alerts(als)
+        self.store.upsert_incidents(incs)
 
-        elapsed = round(time.perf_counter() - t0, 4)
-        run_meta = {
+        dt = round(time.perf_counter() - t0, 4)
+        meta = {
             "source": source_name or Path(eve_path).name,
-            "events_added": added_events,
-            "alerts_generated": len(alerts),
-            "alerts_added": added_alerts,
-            "incidents_active": len(incidents),
-            "malformed_lines": proc_stats.malformed_lines,
-            "duplicates_skipped": proc_stats.duplicates_skipped,
-            "processing_seconds": elapsed,
-            "evaluated_methods": sorted(active_methods),
+            "events_added": add_ev,
+            "alerts_generated": len(als),
+            "alerts_added": add_al,
+            "incidents_active": len(incs),
+            "malformed_lines": st.malformed_lines,
+            "duplicates_skipped": st.duplicates_skipped,
+            "processing_seconds": dt,
+            "evaluated_methods": sorted(mths),
         }
-        self.store.set_last_run_metadata(run_meta)
-        return {
-            **run_meta,
-            "new_alerts": alerts,
-            "incidents": incidents,
-        }
+        self.store.set_last_run_metadata(meta)
+        return {**meta, "new_alerts": als, "incidents": incs}
 
     def process_pcap(
         self,
@@ -126,20 +103,19 @@ class SentinelPipeline:
         include_behavioral: bool = True,
         auth_events: Optional[Iterable[AuthEvent]] = None,
     ) -> Dict[str, Any]:
-        """Run Suricata offline on a PCAP and ingest the resulting EVE JSON into SENTINEL."""
-        pcap = Path(pcap_path).resolve()
-        log_dir = output_dir or (self.config.suricata_logs_dir / pcap.stem)
+        p = Path(pcap_path).resolve()
+        out = output_dir or (self.config.suricata_logs_dir / p.stem)
 
-        suricata_res = run_suricata_on_pcap(
-            pcap_path=pcap,
+        res = run_suricata_on_pcap(
+            pcap_path=p,
             rules_file=self.config.rules_file,
-            output_dir=log_dir,
+            output_dir=out,
             suricata_config=self.config.suricata_config_path,
             clean_output_dir=True,
         )
-        if not suricata_res.eve_json_path.is_file():
+        if not res.eve_json_path.is_file():
             return {
-                "source": pcap.name,
+                "source": p.name,
                 "events_added": 0,
                 "alerts_generated": 0,
                 "alerts_added": 0,
@@ -153,26 +129,25 @@ class SentinelPipeline:
             }
 
         return self.process_eve_file(
-            eve_path=suricata_res.eve_json_path,
-            source_name=pcap.name,
+            eve_path=res.eve_json_path,
+            source_name=p.name,
             include_signature=include_signature,
             include_behavioral=include_behavioral,
             auth_events=auth_events,
         )
 
     def process_auth_logs(self, lines: Iterable[str]) -> Dict[str, Any]:
-        """Parse authentication logs, detect brute-force patterns, correlate, and store."""
-        auth_events = parse_auth_log_lines(lines)
-        alerts = detect_brute_force(auth_events, self.config)
+        auth = parse_auth_log_lines(lines)
+        als = detect_brute_force(auth, self.config)
         self.correlator.evaluated_methods = set(self.evaluated_methods)
-        incidents = self.correlator.correlate(alerts)
-        added_alerts = self.store.add_alerts(alerts)
-        self.store.upsert_incidents(incidents)
+        incs = self.correlator.correlate(als)
+        add_al = self.store.add_alerts(als)
+        self.store.upsert_incidents(incs)
         return {
-            "auth_events_parsed": len(auth_events),
-            "alerts_generated": len(alerts),
-            "alerts_added": added_alerts,
-            "incidents_active": len(incidents),
-            "new_alerts": alerts,
-            "incidents": incidents,
+            "auth_events_parsed": len(auth),
+            "alerts_generated": len(als),
+            "alerts_added": add_al,
+            "incidents_active": len(incs),
+            "new_alerts": als,
+            "incidents": incs,
         }

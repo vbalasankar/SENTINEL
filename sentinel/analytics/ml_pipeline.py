@@ -1,18 +1,8 @@
-"""CIC-IDS2017 preprocessing, Random Forest training, evaluation, and inference (Phase 5).
-
-IMPORTANT ARCHITECTURAL NOTE:
-CIC-IDS2017 CSV files contain 78+ bidirectional CICFlowMeter statistical features.
-Suricata EVE JSON records do not directly expose all CICFlowMeter features.
-Therefore, dataset-based ML evaluation is kept separate from Suricata PCAP
-ingestion in v1; never pass raw EVE JSON fields directly into a CIC-trained model.
-"""
-
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import joblib
 import numpy as np
@@ -31,7 +21,6 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
-# Non-feature / identifier / leakage columns commonly found in CIC-IDS2017 exports
 NON_FEATURE_COLUMNS = {
     "flow_id",
     "source_ip",
@@ -46,75 +35,62 @@ NON_FEATURE_COLUMNS = {
 
 
 class MLInferenceError(ValueError):
-    """Raised when input features for ML inference fail schema or type validation."""
+    pass
 
 
 def normalize_column_name(col: str) -> str:
-    """Normalize CIC-IDS2017 column names (strip spaces, lowercase, snake_case)."""
-    cleaned = col.strip().lower()
-    cleaned = cleaned.replace("/", "_per_")
-    cleaned = re.sub(r"[^a-z0-9]+", "_", cleaned)
-    return cleaned.strip("_")
+    s = col.strip().lower().replace("/", "_per_")
+    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
 
 
 def clean_label_text(value: Any) -> str:
-    """Normalize CIC-IDS2017 class labels and repair common Windows-1252/UTF-8 mojibake."""
-    text = str(value).strip()
-    text = text.replace("\ufffd", "-").replace("\x96", "-").replace("–", "-")
-    text = re.sub(r"\s+", " ", text)
-    return text
+    s = str(value).strip().replace("\ufffd", "-").replace("\x96", "-").replace("–", "-")
+    return re.sub(r"\s+", " ", s)
 
 
 def load_cic_csv_files(
     csv_paths: Sequence[Union[str, Path]],
     max_rows_per_file: Optional[int] = None,
 ) -> pd.DataFrame:
-    """Load one or more CIC-IDS2017 CSV files with normalized columns and `capture_day` tag."""
     if not csv_paths:
         raise ValueError("csv_paths must contain at least one CSV file path.")
 
-    frames: List[pd.DataFrame] = []
-    for raw_path in csv_paths:
-        path = Path(raw_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"Dataset CSV not found: {path}")
+    dfs: List[pd.DataFrame] = []
+    for raw in csv_paths:
+        p = Path(raw)
+        if not p.is_file():
+            raise FileNotFoundError(f"Dataset CSV not found: {p}")
 
         df = pd.read_csv(
-            path,
+            p,
             nrows=max_rows_per_file,
             low_memory=False,
             encoding="utf-8",
             encoding_errors="replace",
         )
         df.columns = [normalize_column_name(c) for c in df.columns]
-        # Deduplicate identically named columns if a CSV had collisions after normalization
         df = df.loc[:, ~df.columns.duplicated()]
         if "capture_day" not in df.columns:
-            df["capture_day"] = path.stem
-        frames.append(df)
+            df["capture_day"] = p.stem
+        dfs.append(df)
 
-    return pd.concat(frames, ignore_index=True)
+    return pd.concat(dfs, ignore_index=True)
 
 
 def inspect_dataframe(df: pd.DataFrame, label_col: str = "label") -> Dict[str, Any]:
-    """Return structural, missing-value, infinite-value, and class-distribution telemetry."""
-    numeric_df = df.select_dtypes(include=[np.number])
-    inf_count = int(np.isinf(numeric_df.to_numpy(dtype=np.float64, copy=False)).sum()) if not numeric_df.empty else 0
-    nan_count = int(df.isna().sum().sum())
-    dup_count = int(df.duplicated().sum())
-    class_counts = (
-        df[label_col].astype(str).map(clean_label_text).value_counts().to_dict()
-        if label_col in df.columns
-        else {}
-    )
+    num = df.select_dtypes(include=[np.number])
+    inf_n = int(np.isinf(num.to_numpy(dtype=np.float64, copy=False)).sum()) if not num.empty else 0
+    nan_n = int(df.isna().sum().sum())
+    dup_n = int(df.duplicated().sum())
+    cls = df[label_col].astype(str).map(clean_label_text).value_counts().to_dict() if label_col in df.columns else {}
     return {
         "rows": int(df.shape[0]),
         "columns": int(df.shape[1]),
-        "duplicate_rows": dup_count,
-        "nan_cells": nan_count,
-        "inf_cells": inf_count,
+        "duplicate_rows": dup_n,
+        "nan_cells": nan_n,
+        "inf_cells": inf_n,
         "memory_mb": round(float(df.memory_usage(deep=True).sum()) / (1024 * 1024), 2),
-        "class_distribution": class_counts,
+        "class_distribution": cls,
     }
 
 
@@ -123,66 +99,54 @@ def preprocess_cic_dataframe(
     label_col: str = "label",
     drop_zero_variance: bool = True,
 ) -> Tuple[pd.DataFrame, pd.Series, Optional[pd.Series], Dict[str, Any]]:
-    """Clean CIC-IDS2017 DataFrame: normalize labels, deduplicate, replace Inf->NaN, select numeric features.
-
-    Note: Missing-value imputation is intentionally deferred to the scikit-learn Pipeline
-    fitted strictly on the training split to prevent train/test data leakage.
-    """
     if label_col not in df.columns:
         raise ValueError(f"Expected label column '{label_col}' not found in DataFrame.")
 
-    work = df.copy()
-    work[label_col] = work[label_col].map(clean_label_text)
-    work = work[work[label_col].notna() & (work[label_col] != "") & (work[label_col].str.lower() != "nan")]
+    wk = df.copy()
+    wk[label_col] = wk[label_col].map(clean_label_text)
+    wk = wk[wk[label_col].notna() & (wk[label_col] != "") & (wk[label_col].str.lower() != "nan")]
 
-    rows_before_dedup = len(work)
-    feature_and_label_cols = [c for c in work.columns if c not in {"capture_day"}]
-    work = work.drop_duplicates(subset=feature_and_label_cols).reset_index(drop=True)
-    duplicates_removed = rows_before_dedup - len(work)
+    n0 = len(wk)
+    sub = [c for c in wk.columns if c not in {"capture_day"}]
+    wk = wk.drop_duplicates(subset=sub).reset_index(drop=True)
+    dups = n0 - len(wk)
 
-    capture_days = work["capture_day"].copy() if "capture_day" in work.columns else None
+    days = wk["capture_day"].copy() if "capture_day" in wk.columns else None
 
-    # Sort chronologically if timestamp is present (used for leakage-safe time splits)
-    if "timestamp" in work.columns:
-        parsed_ts = pd.to_datetime(work["timestamp"], errors="coerce")
-        if parsed_ts.notna().any():
-            work["_parsed_ts"] = parsed_ts
-            work = work.sort_values("_parsed_ts", kind="mergesort").reset_index(drop=True)
-            if capture_days is not None:
-                capture_days = work["capture_day"].copy()
-            work = work.drop(columns=["_parsed_ts"])
+    if "timestamp" in wk.columns:
+        ts = pd.to_datetime(wk["timestamp"], errors="coerce")
+        if ts.notna().any():
+            wk["_ts"] = ts
+            wk = wk.sort_values("_ts", kind="mergesort").reset_index(drop=True)
+            if days is not None:
+                days = wk["capture_day"].copy()
+            wk = wk.drop(columns=["_ts"])
 
-    y = work[label_col].astype(str)
+    y = wk[label_col].astype(str)
+    cols = [c for c in wk.columns if c != label_col and c not in NON_FEATURE_COLUMNS]
 
-    candidate_cols = [
-        c for c in work.columns
-        if c != label_col and c not in NON_FEATURE_COLUMNS
-    ]
+    X = wk[cols].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    X = work[candidate_cols].apply(pd.to_numeric, errors="coerce")
-    X = X.replace([np.inf, -np.inf], np.nan)
+    nan_cols = [c for c in X.columns if X[c].isna().all()]
+    if nan_cols:
+        X = X.drop(columns=nan_cols)
 
-    # Drop columns that are completely NaN
-    all_nan_cols = [c for c in X.columns if X[c].isna().all()]
-    if all_nan_cols:
-        X = X.drop(columns=all_nan_cols)
-
-    zero_var_cols: List[str] = []
+    zv_cols: List[str] = []
     if drop_zero_variance:
-        stds = X.std(numeric_only=True, skipna=True)
-        zero_var_cols = [c for c in X.columns if pd.isna(stds.get(c)) or stds.get(c, 0.0) == 0.0]
-        if zero_var_cols:
-            X = X.drop(columns=zero_var_cols)
+        sds = X.std(numeric_only=True, skipna=True)
+        zv_cols = [c for c in X.columns if pd.isna(sds.get(c)) or sds.get(c, 0.0) == 0.0]
+        if zv_cols:
+            X = X.drop(columns=zv_cols)
 
-    summary = {
+    meta = {
         "rows_after_cleaning": int(len(X)),
-        "duplicates_removed": int(duplicates_removed),
+        "duplicates_removed": int(dups),
         "selected_features_count": int(X.shape[1]),
-        "dropped_all_nan_cols": all_nan_cols,
-        "dropped_zero_var_cols": zero_var_cols,
+        "dropped_all_nan_cols": nan_cols,
+        "dropped_zero_var_cols": zv_cols,
         "remaining_nan_cells": int(X.isna().sum().sum()),
     }
-    return X, y, capture_days, summary
+    return X, y, days, meta
 
 
 def split_train_test_leakage_safe(
@@ -192,58 +156,46 @@ def split_train_test_leakage_safe(
     test_size: float = 0.25,
     random_state: int = 42,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, str]:
-    """Split data avoiding leakage: prefer capture-day holdout, then chronological per-class, then stratified."""
     if not (0.05 <= test_size <= 0.5):
         raise ValueError("test_size must be between 0.05 and 0.5")
 
-    # 1. Prefer capture-day holdout if >= 2 capture days exist and test day covers training classes
     if capture_days is not None and capture_days.nunique() >= 2:
-        unique_days = list(dict.fromkeys(capture_days.tolist()))
-        holdout_day = unique_days[-1]
-        test_mask = capture_days == holdout_day
-        train_mask = ~test_mask
-        train_classes = set(y[train_mask].unique())
-        test_classes = set(y[test_mask].unique())
-        if train_classes and test_classes.issubset(train_classes) and train_mask.sum() > 0 and test_mask.sum() > 0:
+        days = list(dict.fromkeys(capture_days.tolist()))
+        hold = days[-1]
+        te_m = capture_days == hold
+        tr_m = ~te_m
+        tr_c = set(y[tr_m].unique())
+        te_c = set(y[te_m].unique())
+        if tr_c and te_c.issubset(tr_c) and tr_m.sum() > 0 and te_m.sum() > 0:
             return (
-                X.loc[train_mask].reset_index(drop=True),
-                X.loc[test_mask].reset_index(drop=True),
-                y.loc[train_mask].reset_index(drop=True),
-                y.loc[test_mask].reset_index(drop=True),
-                f"capture_day_holdout ({holdout_day})",
+                X.loc[tr_m].reset_index(drop=True),
+                X.loc[te_m].reset_index(drop=True),
+                y.loc[tr_m].reset_index(drop=True),
+                y.loc[te_m].reset_index(drop=True),
+                f"capture_day_holdout ({hold})",
             )
 
-    # 2. Within-class chronological split (preserves temporal ordering per class without unseen test classes)
-    counts = y.value_counts()
-    if (counts >= 4).all():
-        train_idx: List[int] = []
-        test_idx: List[int] = []
-        for cls_name in counts.index:
-            cls_indices = y[y == cls_name].index.tolist()
-            split_pt = max(1, int(round(len(cls_indices) * (1.0 - test_size))))
-            split_pt = min(split_pt, len(cls_indices) - 1)
-            train_idx.extend(cls_indices[:split_pt])
-            test_idx.extend(cls_indices[split_pt:])
+    cnts = y.value_counts()
+    if (cnts >= 4).all():
+        tr_i: List[int] = []
+        te_i: List[int] = []
+        for cls in cnts.index:
+            idxs = y[y == cls].index.tolist()
+            cut = max(1, int(round(len(idxs) * (1.0 - test_size))))
+            cut = min(cut, len(idxs) - 1)
+            tr_i.extend(idxs[:cut])
+            te_i.extend(idxs[cut:])
         return (
-            X.loc[train_idx].reset_index(drop=True),
-            X.loc[test_idx].reset_index(drop=True),
-            y.loc[train_idx].reset_index(drop=True),
-            y.loc[test_idx].reset_index(drop=True),
+            X.loc[tr_i].reset_index(drop=True),
+            X.loc[te_i].reset_index(drop=True),
+            y.loc[tr_i].reset_index(drop=True),
+            y.loc[te_i].reset_index(drop=True),
             "within_class_chronological_split",
         )
 
-    # 3. Fallback: stratified random split (explicitly noted when rare classes have <4 samples)
-    stratify_target = y if (counts >= 2).all() else None
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=random_state, stratify=stratify_target
-    )
-    return (
-        X_train.reset_index(drop=True),
-        X_test.reset_index(drop=True),
-        y_train.reset_index(drop=True),
-        y_test.reset_index(drop=True),
-        "stratified_random_split",
-    )
+    st = y if (cnts >= 2).all() else None
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=test_size, random_state=random_state, stratify=st)
+    return X_tr.reset_index(drop=True), X_te.reset_index(drop=True), y_tr.reset_index(drop=True), y_te.reset_index(drop=True), "stratified_random_split"
 
 
 def compute_false_positive_rates(
@@ -251,27 +203,22 @@ def compute_false_positive_rates(
     class_names: Sequence[str],
     benign_label: str = "BENIGN",
 ) -> Dict[str, Any]:
-    """Compute per-class One-vs-Rest FPR and overall benign-as-attack FPR."""
-    total = int(cm.sum())
-    per_class_fpr: Dict[str, float] = {}
-    for idx, name in enumerate(class_names):
-        fp = int(cm[:, idx].sum() - cm[idx, idx])
-        tn = int(total - cm[idx, :].sum() - cm[:, idx].sum() + cm[idx, idx])
-        per_class_fpr[name] = round(fp / (fp + tn), 6) if (fp + tn) > 0 else 0.0
+    tot = int(cm.sum())
+    per: Dict[str, float] = {}
+    for i, nm in enumerate(class_names):
+        fp = int(cm[:, i].sum() - cm[i, i])
+        tn = int(tot - cm[i, :].sum() - cm[:, i].sum() + cm[i, i])
+        per[nm] = round(fp / (fp + tn), 6) if (fp + tn) > 0 else 0.0
 
-    benign_as_attack_fpr: Optional[float] = None
-    benign_matches = [i for i, c in enumerate(class_names) if c.upper() == benign_label.upper()]
-    if benign_matches:
-        b_idx = benign_matches[0]
-        benign_total = int(cm[b_idx, :].sum())
-        benign_correct = int(cm[b_idx, b_idx])
-        benign_fp = benign_total - benign_correct
-        benign_as_attack_fpr = round(benign_fp / benign_total, 6) if benign_total > 0 else 0.0
+    b_fpr: Optional[float] = None
+    hit = [i for i, c in enumerate(class_names) if c.upper() == benign_label.upper()]
+    if hit:
+        bi = hit[0]
+        bt = int(cm[bi, :].sum())
+        bfp = bt - int(cm[bi, bi])
+        b_fpr = round(bfp / bt, 6) if bt > 0 else 0.0
 
-    return {
-        "benign_as_attack_fpr": benign_as_attack_fpr,
-        "per_class_ovr_fpr": per_class_fpr,
-    }
+    return {"benign_as_attack_fpr": b_fpr, "per_class_ovr_fpr": per}
 
 
 def train_random_forest_model(
@@ -281,27 +228,20 @@ def train_random_forest_model(
     max_depth: Optional[int] = 20,
     random_state: int = 42,
 ) -> Tuple[Pipeline, LabelEncoder]:
-    """Fit a leakage-safe median-imputer + balanced Random Forest classifier."""
-    label_encoder = LabelEncoder()
-    y_enc = label_encoder.fit_transform(y_train.astype(str))
-
-    pipeline = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-            (
-                "rf",
-                RandomForestClassifier(
-                    n_estimators=n_estimators,
-                    max_depth=max_depth,
-                    class_weight="balanced_subsample",
-                    n_jobs=-1,
-                    random_state=random_state,
-                ),
-            ),
-        ]
-    )
-    pipeline.fit(X_train, y_enc)
-    return pipeline, label_encoder
+    le = LabelEncoder()
+    ye = le.fit_transform(y_train.astype(str))
+    pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("rf", RandomForestClassifier(
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            class_weight="balanced_subsample",
+            n_jobs=-1,
+            random_state=random_state,
+        )),
+    ])
+    pipe.fit(X_train, ye)
+    return pipe, le
 
 
 def evaluate_classifier(
@@ -312,45 +252,34 @@ def evaluate_classifier(
     feature_names: Sequence[str],
     benign_label: str = "BENIGN",
 ) -> Dict[str, Any]:
-    """Evaluate trained classifier across accuracy, macro/weighted F1, per-class metrics, CM, and FPR."""
-    y_true_enc = label_encoder.transform(y_test.astype(str))
-    y_pred_enc = pipeline.predict(X_test)
-    class_names = list(label_encoder.classes_)
-    labels_idx = list(range(len(class_names)))
+    yt = label_encoder.transform(y_test.astype(str))
+    yp = pipeline.predict(X_test)
+    cls = list(label_encoder.classes_)
+    lbl = list(range(len(cls)))
 
-    cm = confusion_matrix(y_true_enc, y_pred_enc, labels=labels_idx)
-    report_dict = classification_report(
-        y_true_enc,
-        y_pred_enc,
-        labels=labels_idx,
-        target_names=class_names,
-        output_dict=True,
-        zero_division=0,
-    )
-    fpr_info = compute_false_positive_rates(cm, class_names, benign_label=benign_label)
+    cm = confusion_matrix(yt, yp, labels=lbl)
+    rep = classification_report(yt, yp, labels=lbl, target_names=cls, output_dict=True, zero_division=0)
+    fpr = compute_false_positive_rates(cm, cls, benign_label=benign_label)
 
-    rf_est = pipeline.named_steps["rf"]
-    importances = sorted(
-        [
-            {"feature": fname, "importance": round(float(imp), 6)}
-            for fname, imp in zip(feature_names, rf_est.feature_importances_)
-        ],
-        key=lambda item: item["importance"],
+    rf = pipeline.named_steps["rf"]
+    imps = sorted(
+        [{"feature": fn, "importance": round(float(im), 6)} for fn, im in zip(feature_names, rf.feature_importances_)],
+        key=lambda x: x["importance"],
         reverse=True,
     )
 
     return {
-        "accuracy": round(float(accuracy_score(y_true_enc, y_pred_enc)), 6),
-        "macro_precision": round(float(precision_score(y_true_enc, y_pred_enc, average="macro", zero_division=0)), 6),
-        "macro_recall": round(float(recall_score(y_true_enc, y_pred_enc, average="macro", zero_division=0)), 6),
-        "macro_f1": round(float(f1_score(y_true_enc, y_pred_enc, average="macro", zero_division=0)), 6),
-        "weighted_f1": round(float(f1_score(y_true_enc, y_pred_enc, average="weighted", zero_division=0)), 6),
-        "benign_as_attack_fpr": fpr_info["benign_as_attack_fpr"],
-        "per_class_ovr_fpr": fpr_info["per_class_ovr_fpr"],
-        "class_names": class_names,
+        "accuracy": round(float(accuracy_score(yt, yp)), 6),
+        "macro_precision": round(float(precision_score(yt, yp, average="macro", zero_division=0)), 6),
+        "macro_recall": round(float(recall_score(yt, yp, average="macro", zero_division=0)), 6),
+        "macro_f1": round(float(f1_score(yt, yp, average="macro", zero_division=0)), 6),
+        "weighted_f1": round(float(f1_score(yt, yp, average="weighted", zero_division=0)), 6),
+        "benign_as_attack_fpr": fpr["benign_as_attack_fpr"],
+        "per_class_ovr_fpr": fpr["per_class_ovr_fpr"],
+        "class_names": cls,
         "confusion_matrix": cm.tolist(),
-        "classification_report": report_dict,
-        "feature_importances": importances,
+        "classification_report": rep,
+        "feature_importances": imps,
     }
 
 
@@ -363,35 +292,32 @@ def train_and_evaluate_isolation_forest(
     contamination: float = 0.05,
     random_state: int = 42,
 ) -> Dict[str, Any]:
-    """Optional experiment: unsupervised Isolation Forest fitted strictly on BENIGN training flows."""
-    benign_mask = y_train.astype(str).str.upper() == benign_label.upper()
-    if int(benign_mask.sum()) < 10:
+    bm = y_train.astype(str).str.upper() == benign_label.upper()
+    if int(bm.sum()) < 10:
         raise ValueError("Need at least 10 BENIGN training rows to fit Isolation Forest.")
 
-    X_benign_train = X_train.loc[benign_mask]
-    iso_pipe = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler()),
-            ("iso", IsolationForest(contamination=contamination, random_state=random_state, n_jobs=-1)),
-        ]
-    )
-    iso_pipe.fit(X_benign_train)
+    Xb = X_train.loc[bm]
+    pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+        ("iso", IsolationForest(contamination=contamination, random_state=random_state, n_jobs=-1)),
+    ])
+    pipe.fit(Xb)
 
-    raw_preds = iso_pipe.predict(X_test)  # +1 inlier (benign), -1 outlier (attack)
-    y_pred_attack = (raw_preds == -1).astype(int)
-    y_true_attack = (y_test.astype(str).str.upper() != benign_label.upper()).astype(int)
+    raw = pipe.predict(X_test)
+    yp = (raw == -1).astype(int)
+    yt = (y_test.astype(str).str.upper() != benign_label.upper()).astype(int)
 
-    cm = confusion_matrix(y_true_attack, y_pred_attack, labels=[0, 1])
-    tn, fp, fn, tp = (int(cm[0, 0]), int(cm[0, 1]), int(cm[1, 0]), int(cm[1, 1]))
+    cm = confusion_matrix(yt, yp, labels=[0, 1])
+    tn, fp, fn, tp = int(cm[0, 0]), int(cm[0, 1]), int(cm[1, 0]), int(cm[1, 1])
     fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
 
     return {
-        "train_benign_rows": int(benign_mask.sum()),
-        "accuracy": round(float(accuracy_score(y_true_attack, y_pred_attack)), 6),
-        "precision_attack": round(float(precision_score(y_true_attack, y_pred_attack, zero_division=0)), 6),
-        "recall_attack": round(float(recall_score(y_true_attack, y_pred_attack, zero_division=0)), 6),
-        "f1_attack": round(float(f1_score(y_true_attack, y_pred_attack, zero_division=0)), 6),
+        "train_benign_rows": int(bm.sum()),
+        "accuracy": round(float(accuracy_score(yt, yp)), 6),
+        "precision_attack": round(float(precision_score(yt, yp, zero_division=0)), 6),
+        "recall_attack": round(float(recall_score(yt, yp, zero_division=0)), 6),
+        "f1_attack": round(float(f1_score(yt, yp, zero_division=0)), 6),
         "false_positive_rate": round(float(fpr), 6),
         "confusion_matrix_binary": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
     }
@@ -407,10 +333,9 @@ def export_model_bundle(
     dataset_info: Dict[str, Any],
     benign_label: str = "BENIGN",
 ) -> Path:
-    """Serialize trained model pipeline, encoder, feature schema, and metrics via Joblib."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    bundle = {
+    bnd = {
         "model": pipeline,
         "label_encoder": label_encoder,
         "feature_names": list(feature_names),
@@ -418,25 +343,21 @@ def export_model_bundle(
         "split_strategy": split_strategy,
         "dataset_info": dataset_info,
         "evaluation_metrics": evaluation_metrics,
-        "schema_note": (
-            "Trained on CICFlowMeter flow features. Do not pass raw Suricata EVE JSON "
-            "records without a compatible feature-extraction pipeline."
-        ),
+        "schema_note": "Trained on CICFlowMeter flow features; do not pass raw EVE JSON fields directly.",
     }
-    joblib.dump(bundle, out, compress=3)
+    joblib.dump(bnd, out, compress=3)
     return out
 
 
 def load_model_bundle(model_path: Path) -> Dict[str, Any]:
-    """Load and validate a serialized SENTINEL Joblib model bundle."""
-    path = Path(model_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Model bundle not found: {path}")
-    bundle = joblib.load(path)
-    for key in ("model", "label_encoder", "feature_names"):
-        if key not in bundle:
-            raise MLInferenceError(f"Corrupt model bundle missing required key: {key}")
-    return bundle
+    p = Path(model_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Model bundle not found: {p}")
+    bnd = joblib.load(p)
+    for k in ("model", "label_encoder", "feature_names"):
+        if k not in bnd:
+            raise MLInferenceError(f"Corrupt model bundle missing required key: {k}")
+    return bnd
 
 
 def predict_flow_records(
@@ -444,18 +365,10 @@ def predict_flow_records(
     records: Union[pd.DataFrame, Sequence[Dict[str, Any]]],
     strict: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Run validated inference on CICFlowMeter-compatible records.
-
-    Handles invalid feature cases explicitly:
-    - Empty inputs raise MLInferenceError.
-    - Missing required feature columns raise MLInferenceError when strict=True.
-    - Non-numeric / Inf / NaN values are detected; strict=True raises MLInferenceError if
-      all values in a row are invalid or non-finite values exist when coercion fails.
-    """
-    feature_names: List[str] = list(bundle["feature_names"])
-    model: Pipeline = bundle["model"]
-    label_encoder: LabelEncoder = bundle["label_encoder"]
-    benign_label: str = str(bundle.get("benign_label", "BENIGN"))
+    fnames: List[str] = list(bundle["feature_names"])
+    mdl: Pipeline = bundle["model"]
+    le: LabelEncoder = bundle["label_encoder"]
+    blbl: str = str(bundle.get("benign_label", "BENIGN"))
 
     if isinstance(records, pd.DataFrame):
         df = records.copy()
@@ -468,61 +381,46 @@ def predict_flow_records(
         raise MLInferenceError("Input DataFrame for ML inference is empty.")
 
     df.columns = [normalize_column_name(str(c)) for c in df.columns]
-    missing_cols = [c for c in feature_names if c not in df.columns]
-    if missing_cols:
+    miss = [c for c in fnames if c not in df.columns]
+    if miss:
         if strict:
-            raise MLInferenceError(
-                f"Missing {len(missing_cols)} required feature column(s), e.g. {missing_cols[:5]}"
-            )
-        for col in missing_cols:
-            df[col] = np.nan
+            raise MLInferenceError(f"Missing {len(miss)} required feature column(s), e.g. {miss[:5]}")
+        for c in miss:
+            df[c] = np.nan
 
-    X_raw = df[feature_names].copy()
-    X_num = X_raw.apply(pd.to_numeric, errors="coerce")
+    Xr = df[fnames].copy()
+    Xn = Xr.apply(pd.to_numeric, errors="coerce")
 
-    # Detect non-numeric entries that became NaN during coercion
-    originally_present = X_raw.notna()
-    coerced_nan = X_num.isna() & originally_present
-    non_numeric_count = int(coerced_nan.sum().sum())
+    bad_str = int((Xn.isna() & Xr.notna()).sum().sum())
+    inf_n = int(np.isinf(Xn.to_numpy(dtype=np.float64, copy=True)).sum())
+    if strict and (bad_str > 0 or inf_n > 0):
+        raise MLInferenceError(f"Invalid feature values detected: non_numeric={bad_str}, inf={inf_n}")
 
-    inf_mask = np.isinf(X_num.to_numpy(dtype=np.float64, copy=True))
-    inf_count = int(inf_mask.sum())
+    Xc = Xn.replace([np.inf, -np.inf], np.nan)
+    bad_rows = Xc.isna().all(axis=1)
+    if bad_rows.any():
+        idxs = [int(i) for i in Xc.index[bad_rows].tolist()]
+        raise MLInferenceError(f"Rows have zero valid numeric features: indices={idxs}")
 
-    if strict and (non_numeric_count > 0 or inf_count > 0):
-        raise MLInferenceError(
-            f"Invalid feature values detected: non_numeric={non_numeric_count}, inf={inf_count}"
-        )
+    preds = mdl.predict(Xc)
+    probs = mdl.predict_proba(Xc)
+    cls = list(le.classes_)
+    b_idx = [i for i, c in enumerate(cls) if c.upper() == blbl.upper()]
 
-    X_clean = X_num.replace([np.inf, -np.inf], np.nan)
-    all_nan_rows = X_clean.isna().all(axis=1)
-    if all_nan_rows.any():
-        bad_indices = [int(i) for i in X_clean.index[all_nan_rows].tolist()]
-        raise MLInferenceError(f"Rows have zero valid numeric features: indices={bad_indices}")
+    out: List[Dict[str, Any]] = []
+    for i in range(len(Xc)):
+        lbl = str(le.inverse_transform([preds[i]])[0])
+        pr = probs[i]
+        cf = float(np.max(pr))
+        ap = float(1.0 - pr[b_idx[0]]) if b_idx else (0.0 if lbl.upper() == blbl.upper() else cf)
 
-    preds_enc = model.predict(X_clean)
-    probs = model.predict_proba(X_clean)
-    classes = list(label_encoder.classes_)
-    benign_indices = [i for i, c in enumerate(classes) if c.upper() == benign_label.upper()]
-
-    results: List[Dict[str, Any]] = []
-    for row_idx in range(len(X_clean)):
-        pred_label = str(label_encoder.inverse_transform([preds_enc[row_idx]])[0])
-        row_probs = probs[row_idx]
-        confidence = float(np.max(row_probs))
-        if benign_indices:
-            attack_prob = float(1.0 - row_probs[benign_indices[0]])
-        else:
-            attack_prob = 0.0 if pred_label.upper() == benign_label.upper() else confidence
-
-        results.append(
-            {
-                "row_index": row_idx,
-                "predicted_label": pred_label,
-                "is_attack": pred_label.upper() != benign_label.upper(),
-                "confidence": round(confidence, 4),
-                "attack_probability": round(attack_prob, 4),
-                "ml_evidence_score": round(attack_prob * 100.0, 2),
-                "imputed_missing_features": int(X_clean.iloc[row_idx].isna().sum()),
-            }
-        )
-    return results
+        out.append({
+            "row_index": i,
+            "predicted_label": lbl,
+            "is_attack": lbl.upper() != blbl.upper(),
+            "confidence": round(cf, 4),
+            "attack_probability": round(ap, 4),
+            "ml_evidence_score": round(ap * 100.0, 2),
+            "imputed_missing_features": int(Xc.iloc[i].isna().sum()),
+        })
+    return out

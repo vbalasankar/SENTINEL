@@ -1,5 +1,3 @@
-"""EVE JSON parsing and event normalization modules (Phase 3)."""
-
 from sentinel.ingestion.eve_parser import (
     EveProcessor,
     ProcessingStats,

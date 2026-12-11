@@ -1,16 +1,14 @@
-"""Alert correlation and incident grouping engine for SENTINEL (Phase 6)."""
-
 from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from sentinel.analytics.risk_scoring import calculate_risk_score
 from sentinel.core.config import SentinelConfig
 from sentinel.core.schemas import Incident, StandardAlert
 
-_CATEGORY_CANONICAL_MAP: Dict[str, str] = {
+_CAT_MAP: Dict[str, str] = {
     "port_scan": "reconnaissance",
     "portscan": "reconnaissance",
     "attempted-recon": "reconnaissance",
@@ -32,33 +30,29 @@ _CATEGORY_CANONICAL_MAP: Dict[str, str] = {
 
 
 def normalize_correlation_category(raw_category: str) -> str:
-    """Map Suricata classtypes, behavioral categories, and ML labels to canonical categories."""
-    cleaned = raw_category.strip().lower()
-    if cleaned in _CATEGORY_CANONICAL_MAP:
-        return _CATEGORY_CANONICAL_MAP[cleaned]
-    snake = re.sub(r"[^a-z0-9]+", "_", cleaned).strip("_")
-    return snake or "uncategorized"
+    s = raw_category.strip().lower()
+    if s in _CAT_MAP:
+        return _CAT_MAP[s]
+    return re.sub(r"[^a-z0-9]+", "_", s).strip("_") or "uncategorized"
 
 
-def _resolve_dest_ip(alert: StandardAlert) -> str:
-    if alert.dest_ip:
-        return alert.dest_ip
-    target_ips = alert.evidence.get("target_ips")
-    if isinstance(target_ips, list) and len(target_ips) == 1 and isinstance(target_ips[0], str):
-        return target_ips[0]
-    if isinstance(target_ips, list) and len(target_ips) > 1:
+def _dst_ip(al: StandardAlert) -> str:
+    if al.dest_ip:
+        return al.dest_ip
+    t = al.evidence.get("target_ips")
+    if isinstance(t, list) and len(t) == 1 and isinstance(t[0], str):
+        return t[0]
+    if isinstance(t, list) and len(t) > 1:
         return "multiple"
     return "unknown"
 
 
-def _make_incident_id(src_ip: str, dest_ip: str, category: str, anchor_epoch: float) -> str:
-    seed = f"{src_ip}|{dest_ip}|{category}|{round(anchor_epoch, 3)}"
-    return "INC-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12].upper()
+def _mk_inc_id(sip: str, dip: str, cat: str, ts: float) -> str:
+    h = hashlib.sha256(f"{sip}|{dip}|{cat}|{round(ts, 3)}".encode("utf-8")).hexdigest()[:12].upper()
+    return f"INC-{h}"
 
 
 class IncidentCorrelator:
-    """Groups related StandardAlert objects into deduplicated Incidents."""
-
     def __init__(
         self,
         config: Optional[SentinelConfig] = None,
@@ -66,79 +60,55 @@ class IncidentCorrelator:
     ) -> None:
         self.config = config or SentinelConfig()
         self.evaluated_methods = evaluated_methods
-        self._incidents: Dict[str, Incident] = {}
-        self._alerts_by_incident: Dict[str, Dict[str, StandardAlert]] = {}
+        self._incs: Dict[str, Incident] = {}
+        self._als: Dict[str, Dict[str, StandardAlert]] = {}
 
     @property
     def incidents(self) -> List[Incident]:
-        return sorted(
-            self._incidents.values(),
-            key=lambda inc: (inc.risk_score, inc.last_observed_epoch),
-            reverse=True,
-        )
+        return sorted(self._incs.values(), key=lambda i: (i.risk_score, i.last_observed_epoch), reverse=True)
 
     def clear(self) -> None:
-        self._incidents.clear()
-        self._alerts_by_incident.clear()
+        self._incs.clear()
+        self._als.clear()
 
-    def _find_matching_incident_id(
-        self,
-        src_ip: str,
-        dest_ip: str,
-        category: str,
-        ts_epoch: float,
-    ) -> Optional[str]:
-        window = self.config.correlation_window_seconds
-        best_id: Optional[str] = None
-        best_distance = float("inf")
+    def _find_match(self, sip: str, dip: str, cat: str, ts: float) -> Optional[str]:
+        win = self.config.correlation_window_seconds
+        best = None
+        dist = float("inf")
 
-        for inc_id, inc in self._incidents.items():
-            if (inc.src_ip or "unknown") != src_ip:
+        for iid, inc in self._incs.items():
+            if (inc.src_ip or "unknown") != sip or inc.detection_category != cat:
                 continue
-            if inc.detection_category != category:
+            idst = inc.dest_ip or "unknown"
+            if idst != dip and dip not in {"unknown", "multiple"} and idst not in {"unknown", "multiple"}:
                 continue
-            inc_dest = inc.dest_ip or "unknown"
-            if inc_dest != dest_ip and dest_ip not in {"unknown", "multiple"} and inc_dest not in {"unknown", "multiple"}:
-                continue
+            if (inc.first_observed_epoch - win) <= ts <= (inc.last_observed_epoch + win):
+                d = abs(ts - inc.last_observed_epoch)
+                if d < dist:
+                    dist = d
+                    best = iid
 
-            # Check whether alert falls within correlation window of existing incident span
-            if (inc.first_observed_epoch - window) <= ts_epoch <= (inc.last_observed_epoch + window):
-                dist = abs(ts_epoch - inc.last_observed_epoch)
-                if dist < best_distance:
-                    best_distance = dist
-                    best_id = inc_id
+        return best
 
-        return best_id
+    def _rebuild(self, iid: str, st: str = "open", nts: Optional[List[str]] = None) -> Incident:
+        amap = self._als[iid]
+        als = sorted(amap.values(), key=lambda a: a.timestamp_epoch)
+        a0, a1 = als[0], als[-1]
 
-    def _rebuild_incident(self, inc_id: str, existing_status: str = "open", existing_notes: Optional[List[str]] = None) -> Incident:
-        alert_map = self._alerts_by_incident[inc_id]
-        alerts = sorted(alert_map.values(), key=lambda a: a.timestamp_epoch)
-        first_alert = alerts[0]
-        last_alert = alerts[-1]
+        sips = {a.src_ip for a in als if a.src_ip}
+        dips = {_dst_ip(a) for a in als} - {"unknown"}
+        sip = next(iter(sips)) if len(sips) == 1 else (a0.src_ip or "unknown")
+        dip = next(iter(dips)) if len(dips) == 1 else ("multiple" if len(dips) > 1 else "unknown")
 
-        src_ips = {a.src_ip for a in alerts if a.src_ip}
-        dest_ips = {_resolve_dest_ip(a) for a in alerts} - {"unknown"}
-        src_ip = next(iter(src_ips)) if len(src_ips) == 1 else (first_alert.src_ip or "unknown")
-        if len(dest_ips) == 1:
-            dest_ip = next(iter(dest_ips))
-        elif len(dest_ips) > 1:
-            dest_ip = "multiple"
-        else:
-            dest_ip = "unknown"
+        cat = normalize_correlation_category(a0.category)
+        mths = sorted({a.detection_method for a in als})
+        rb = calculate_risk_score(als, evaluated_methods=self.evaluated_methods, config=self.config)
 
-        category = normalize_correlation_category(first_alert.category)
-        methods = sorted({a.detection_method for a in alerts})
-        breakdown = calculate_risk_score(
-            alerts,
-            evaluated_methods=self.evaluated_methods,
-            config=self.config,
-        )
-
-        evidence: Dict[str, Any] = {
-            "alert_count": len(alerts),
-            "signatures": sorted({a.signature for a in alerts}),
-            "signature_ids": sorted({a.signature_id for a in alerts if a.signature_id is not None}),
-            "raw_categories": sorted({a.category for a in alerts}),
+        evd: Dict[str, Any] = {
+            "alert_count": len(als),
+            "signatures": sorted({a.signature for a in als}),
+            "signature_ids": sorted({a.signature_id for a in als if a.signature_id is not None}),
+            "raw_categories": sorted({a.category for a in als}),
             "alert_evidence_samples": [
                 {
                     "alert_id": a.alert_id,
@@ -148,64 +118,47 @@ class IncidentCorrelator:
                     "confidence": a.confidence,
                     "evidence": a.evidence,
                 }
-                for a in alerts[:10]
+                for a in als[:10]
             ],
         }
 
         inc = Incident(
-            incident_id=inc_id,
-            src_ip=src_ip,
-            dest_ip=dest_ip,
-            detection_category=category,
-            related_alert_ids=[a.alert_id for a in alerts],
-            detection_methods=methods,
-            evidence=evidence,
-            first_observed=first_alert.timestamp,
-            first_observed_epoch=first_alert.timestamp_epoch,
-            last_observed=last_alert.timestamp,
-            last_observed_epoch=last_alert.timestamp_epoch,
-            risk_score=breakdown.final_risk_score,
-            risk_breakdown=breakdown,
-            severity=breakdown.severity,
-            status=existing_status,  # type: ignore[arg-type]
-            notes=list(existing_notes or []),
+            incident_id=iid,
+            src_ip=sip,
+            dest_ip=dip,
+            detection_category=cat,
+            related_alert_ids=[a.alert_id for a in als],
+            detection_methods=mths,
+            evidence=evd,
+            first_observed=a0.timestamp,
+            first_observed_epoch=a0.timestamp_epoch,
+            last_observed=a1.timestamp,
+            last_observed_epoch=a1.timestamp_epoch,
+            risk_score=rb.final_risk_score,
+            risk_breakdown=rb,
+            severity=rb.severity,
+            status=st,  # type: ignore[arg-type]
+            notes=list(nts or []),
         )
-        self._incidents[inc_id] = inc
+        self._incs[iid] = inc
         return inc
 
     def correlate(self, alerts: Iterable[StandardAlert]) -> List[Incident]:
-        """Ingest alerts, group into deduplicated incidents, and return sorted incidents."""
-        sorted_alerts = sorted(alerts, key=lambda a: a.timestamp_epoch)
+        for al in sorted(alerts, key=lambda a: a.timestamp_epoch):
+            sip = al.src_ip or "unknown"
+            dip = _dst_ip(al)
+            cat = normalize_correlation_category(al.category)
 
-        for alert in sorted_alerts:
-            src_ip = alert.src_ip or "unknown"
-            dest_ip = _resolve_dest_ip(alert)
-            category = normalize_correlation_category(alert.category)
-
-            match_id = self._find_matching_incident_id(
-                src_ip=src_ip,
-                dest_ip=dest_ip,
-                category=category,
-                ts_epoch=alert.timestamp_epoch,
-            )
-
-            if match_id is None:
-                match_id = _make_incident_id(src_ip, dest_ip, category, alert.timestamp_epoch)
-                if match_id not in self._alerts_by_incident:
-                    self._alerts_by_incident[match_id] = {}
-                existing_status = "open"
-                existing_notes: List[str] = []
+            mid = self._find_match(sip, dip, cat, al.timestamp_epoch)
+            if mid is None:
+                mid = _mk_inc_id(sip, dip, cat, al.timestamp_epoch)
+                self._als.setdefault(mid, {})
+                st, nts = "open", []
             else:
-                existing_inc = self._incidents[match_id]
-                existing_status = existing_inc.status
-                existing_notes = existing_inc.notes
+                cur = self._incs[mid]
+                st, nts = cur.status, cur.notes
 
-            # Deduplicate by alert_id
-            self._alerts_by_incident[match_id][alert.alert_id] = alert
-            self._rebuild_incident(
-                match_id,
-                existing_status=existing_status,
-                existing_notes=existing_notes,
-            )
+            self._als[mid][al.alert_id] = al
+            self._rebuild(mid, st=st, nts=nts)
 
         return self.incidents

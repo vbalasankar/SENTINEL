@@ -1,5 +1,3 @@
-"""Streaming Suricata EVE JSON parser, validator, deduplicator, and normalizer."""
-
 from __future__ import annotations
 
 import hashlib
@@ -15,11 +13,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from sentinel.core.schemas import NormalizedEvent, StandardAlert
 
-# Matches trailing timezone offset without colon, e.g., +0000 or -0530
-_TZ_NO_COLON_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 
-# Maps Suricata numeric severity (1=highest) to normalized severity labels and 0-100 scores
-_SURICATA_SEVERITY_MAP: Dict[int, Tuple[str, float]] = {
+_SEV_MAP: Dict[int, Tuple[str, float]] = {
     1: ("high", 80.0),
     2: ("medium", 55.0),
     3: ("low", 25.0),
@@ -29,8 +25,6 @@ _SURICATA_SEVERITY_MAP: Dict[int, Tuple[str, float]] = {
 
 @dataclass
 class ProcessingStats:
-    """Telemetry collected while streaming or processing an EVE JSON file."""
-
     total_lines: int = 0
     blank_lines: int = 0
     malformed_lines: int = 0
@@ -50,37 +44,30 @@ class ProcessingStats:
 
 
 def validate_ip(value: Any) -> Optional[str]:
-    """Validate and canonicalize an IPv4 or IPv6 address string."""
     if value is None or isinstance(value, bool):
         return None
-    text = str(value).strip()
-    if not text:
+    s = str(value).strip()
+    if not s:
         return None
     try:
-        return str(ipaddress.ip_address(text))
+        return str(ipaddress.ip_address(s))
     except ValueError:
         return None
 
 
 def validate_port(value: Any) -> Optional[int]:
-    """Validate a TCP/UDP port integer in the inclusive range 0..65535."""
     if value is None or isinstance(value, bool):
         return None
     try:
-        port = int(value)
+        p = int(value)
     except (TypeError, ValueError):
         return None
-    if 0 <= port <= 65535:
-        return port
+    if 0 <= p <= 65535:
+        return p
     return None
 
 
 def normalize_timestamp(value: Any) -> Tuple[datetime, float, bool]:
-    """Normalize a Suricata/ISO/epoch timestamp into a UTC datetime and epoch float.
-
-    Returns:
-        (utc_datetime, epoch_seconds, is_valid_input)
-    """
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             dt = datetime.fromtimestamp(float(value), tz=timezone.utc)
@@ -89,89 +76,87 @@ def normalize_timestamp(value: Any) -> Tuple[datetime, float, bool]:
             pass
 
     if isinstance(value, str):
-        text = value.strip()
-        if text:
-            if text.endswith("Z"):
-                text = text[:-1] + "+00:00"
+        s = value.strip()
+        if s:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
             else:
-                text = _TZ_NO_COLON_RE.sub(r"\1:\2", text)
+                # fix +0000 style offsets for python <= 3.10
+                s = _TZ_RE.sub(r"\1:\2", s)
             try:
-                dt = datetime.fromisoformat(text)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                else:
-                    dt = dt.astimezone(timezone.utc)
+                dt = datetime.fromisoformat(s)
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
                 return dt, dt.timestamp(), True
             except ValueError:
                 pass
 
-    fallback = datetime.now(timezone.utc)
-    return fallback, fallback.timestamp(), False
+    now = datetime.now(timezone.utc)
+    return now, now.timestamp(), False
 
 
-def _extract_alert_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    alert = record.get("alert")
-    if not isinstance(alert, dict):
+def _ext_alert(rec: Dict[str, Any]) -> Dict[str, Any]:
+    al = rec.get("alert")
+    if not isinstance(al, dict):
         return {}
     return {
-        "action": alert.get("action"),
-        "gid": alert.get("gid"),
-        "signature_id": alert.get("signature_id"),
-        "rev": alert.get("rev"),
-        "signature": alert.get("signature"),
-        "category": alert.get("category"),
-        "severity": alert.get("severity"),
+        "action": al.get("action"),
+        "gid": al.get("gid"),
+        "signature_id": al.get("signature_id"),
+        "rev": al.get("rev"),
+        "signature": al.get("signature"),
+        "category": al.get("category"),
+        "severity": al.get("severity"),
     }
 
 
-def _extract_flow_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    flow = record.get("flow")
-    if not isinstance(flow, dict):
+def _ext_flow(rec: Dict[str, Any]) -> Dict[str, Any]:
+    fl = rec.get("flow")
+    if not isinstance(fl, dict):
         return {}
     return {
-        "pkts_toserver": flow.get("pkts_toserver", 0),
-        "pkts_toclient": flow.get("pkts_toclient", 0),
-        "bytes_toserver": flow.get("bytes_toserver", 0),
-        "bytes_toclient": flow.get("bytes_toclient", 0),
-        "start": flow.get("start"),
-        "end": flow.get("end"),
-        "age": flow.get("age"),
-        "state": flow.get("state"),
-        "reason": flow.get("reason"),
+        "pkts_toserver": fl.get("pkts_toserver", 0),
+        "pkts_toclient": fl.get("pkts_toclient", 0),
+        "bytes_toserver": fl.get("bytes_toserver", 0),
+        "bytes_toclient": fl.get("bytes_toclient", 0),
+        "start": fl.get("start"),
+        "end": fl.get("end"),
+        "age": fl.get("age"),
+        "state": fl.get("state"),
+        "reason": fl.get("reason"),
     }
 
 
-def _extract_dns_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    dns = record.get("dns")
+def _ext_dns(rec: Dict[str, Any]) -> Dict[str, Any]:
+    dns = rec.get("dns")
     if not isinstance(dns, dict):
         return {}
-    queries = dns.get("queries")
-    first_query = queries[0] if isinstance(queries, list) and queries and isinstance(queries[0], dict) else {}
+    qs = dns.get("queries")
+    q0 = qs[0] if isinstance(qs, list) and qs and isinstance(qs[0], dict) else {}
     return {
         "type": dns.get("type"),
-        "rrname": dns.get("rrname") or first_query.get("rrname"),
-        "rrtype": dns.get("rrtype") or first_query.get("rrtype"),
+        "rrname": dns.get("rrname") or q0.get("rrname"),
+        "rrtype": dns.get("rrtype") or q0.get("rrtype"),
         "rcode": dns.get("rcode"),
         "tx_id": dns.get("id") or dns.get("tx_id"),
     }
 
 
-def _extract_http_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    http = record.get("http")
-    if not isinstance(http, dict):
+def _ext_http(rec: Dict[str, Any]) -> Dict[str, Any]:
+    hp = rec.get("http")
+    if not isinstance(hp, dict):
         return {}
     return {
-        "hostname": http.get("hostname"),
-        "url": http.get("url"),
-        "http_method": http.get("http_method"),
-        "status": http.get("status"),
-        "http_user_agent": http.get("http_user_agent"),
-        "length": http.get("length"),
+        "hostname": hp.get("hostname"),
+        "url": hp.get("url"),
+        "http_method": hp.get("http_method"),
+        "status": hp.get("status"),
+        "http_user_agent": hp.get("http_user_agent"),
+        "length": hp.get("length"),
     }
 
 
-def _extract_tls_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    tls = record.get("tls")
+def _ext_tls(rec: Dict[str, Any]) -> Dict[str, Any]:
+    tls = rec.get("tls")
     if not isinstance(tls, dict):
         return {}
     return {
@@ -182,217 +167,189 @@ def _extract_tls_details(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _extract_stats_details(record: Dict[str, Any]) -> Dict[str, Any]:
-    stats = record.get("stats")
-    if not isinstance(stats, dict):
+def _ext_stats(rec: Dict[str, Any]) -> Dict[str, Any]:
+    st = rec.get("stats")
+    if not isinstance(st, dict):
         return {}
-    capture = stats.get("capture", {}) if isinstance(stats.get("capture"), dict) else {}
-    decoder = stats.get("decoder", {}) if isinstance(stats.get("decoder"), dict) else {}
+    cap = st.get("capture", {}) if isinstance(st.get("capture"), dict) else {}
+    dec = st.get("decoder", {}) if isinstance(st.get("decoder"), dict) else {}
     return {
-        "uptime": stats.get("uptime"),
-        "kernel_packets": capture.get("kernel_packets"),
-        "kernel_drops": capture.get("kernel_drops"),
-        "decoder_pkts": decoder.get("pkts"),
-        "decoder_bytes": decoder.get("bytes"),
+        "uptime": st.get("uptime"),
+        "kernel_packets": cap.get("kernel_packets"),
+        "kernel_drops": cap.get("kernel_drops"),
+        "decoder_pkts": dec.get("pkts"),
+        "decoder_bytes": dec.get("bytes"),
     }
 
 
-_DETAIL_EXTRACTORS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
-    "alert": _extract_alert_details,
-    "flow": _extract_flow_details,
-    "dns": _extract_dns_details,
-    "http": _extract_http_details,
-    "tls": _extract_tls_details,
-    "stats": _extract_stats_details,
+_EXTRACTORS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+    "alert": _ext_alert,
+    "flow": _ext_flow,
+    "dns": _ext_dns,
+    "http": _ext_http,
+    "tls": _ext_tls,
+    "stats": _ext_stats,
 }
 
 
 class EveProcessor:
-    """Streaming EVE JSON parser and normalizer with bounded LRU deduplication."""
-
     def __init__(self, dedup_cache_size: int = 50000) -> None:
         if dedup_cache_size < 1:
             raise ValueError("dedup_cache_size must be >= 1")
         self.dedup_cache_size = dedup_cache_size
-        self._seen_ids: OrderedDict[str, None] = OrderedDict()
+        self._seen: OrderedDict[str, None] = OrderedDict()
 
     def reset_dedup_cache(self) -> None:
-        """Clear the bounded deduplication cache."""
-        self._seen_ids.clear()
+        self._seen.clear()
 
-    def _is_duplicate(self, event_id: str) -> bool:
-        if event_id in self._seen_ids:
-            self._seen_ids.move_to_end(event_id)
+    def _is_dup(self, eid: str) -> bool:
+        if eid in self._seen:
+            self._seen.move_to_end(eid)
             return True
-        self._seen_ids[event_id] = None
-        if len(self._seen_ids) > self.dedup_cache_size:
-            self._seen_ids.popitem(last=False)
+        self._seen[eid] = None
+        if len(self._seen) > self.dedup_cache_size:
+            self._seen.popitem(last=False)
         return False
 
     @staticmethod
-    def _compute_event_id(
-        timestamp_epoch: float,
-        event_type: str,
-        src_ip: Optional[str],
-        src_port: Optional[int],
-        dest_ip: Optional[str],
-        dest_port: Optional[int],
-        proto: str,
-        flow_id: Optional[int],
-        signature_id: Optional[int],
-        details: Dict[str, Any],
+    def _hash_id(
+        ts_ep: float,
+        et: str,
+        sip: Optional[str],
+        spt: Optional[int],
+        dip: Optional[str],
+        dpt: Optional[int],
+        prt: str,
+        fid: Optional[int],
+        sid: Optional[int],
+        det: Dict[str, Any],
     ) -> str:
-        payload = {
-            "ts": round(timestamp_epoch, 6),
-            "event_type": event_type,
-            "src_ip": src_ip,
-            "src_port": src_port,
-            "dest_ip": dest_ip,
-            "dest_port": dest_port,
-            "proto": proto,
-            "flow_id": flow_id,
-            "signature_id": signature_id,
-            "details": details,
+        obj = {
+            "ts": round(ts_ep, 6),
+            "event_type": et,
+            "src_ip": sip,
+            "src_port": spt,
+            "dest_ip": dip,
+            "dest_port": dpt,
+            "proto": prt,
+            "flow_id": fid,
+            "signature_id": sid,
+            "details": det,
         }
-        canonical = json.dumps(payload, sort_keys=True, default=str)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+        raw = json.dumps(obj, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
-    def parse_record(
-        self,
-        record: Dict[str, Any],
-        stats: Optional[ProcessingStats] = None,
-    ) -> Optional[NormalizedEvent]:
-        """Normalize a decoded EVE JSON object into a NormalizedEvent."""
+    def parse_record(self, record: Dict[str, Any], stats: Optional[ProcessingStats] = None) -> Optional[NormalizedEvent]:
         if not isinstance(record, dict):
             if stats is not None:
                 stats.malformed_lines += 1
             return None
 
-        warnings: List[str] = []
-
-        raw_type = record.get("event_type")
-        if isinstance(raw_type, str) and raw_type.strip():
-            event_type = raw_type.strip().lower()
+        wrn: List[str] = []
+        rt = record.get("event_type")
+        if isinstance(rt, str) and rt.strip():
+            et = rt.strip().lower()
         else:
-            event_type = "unknown"
-            warnings.append("missing_event_type")
+            et = "unknown"
+            wrn.append("missing_event_type")
 
-        dt, epoch, ts_valid = normalize_timestamp(record.get("timestamp"))
-        if not ts_valid:
-            warnings.append("missing_or_invalid_timestamp")
+        dt, ep, ok = normalize_timestamp(record.get("timestamp"))
+        if not ok:
+            wrn.append("missing_or_invalid_timestamp")
             if stats is not None:
                 stats.missing_timestamp_count += 1
 
-        src_ip = validate_ip(record.get("src_ip"))
-        if "src_ip" in record and record["src_ip"] is not None and src_ip is None:
-            warnings.append("invalid_src_ip")
+        sip = validate_ip(record.get("src_ip"))
+        if "src_ip" in record and record["src_ip"] is not None and sip is None:
+            wrn.append("invalid_src_ip")
             if stats is not None:
                 stats.invalid_ip_count += 1
 
-        dest_ip = validate_ip(record.get("dest_ip"))
-        if "dest_ip" in record and record["dest_ip"] is not None and dest_ip is None:
-            warnings.append("invalid_dest_ip")
+        dip = validate_ip(record.get("dest_ip"))
+        if "dest_ip" in record and record["dest_ip"] is not None and dip is None:
+            wrn.append("invalid_dest_ip")
             if stats is not None:
                 stats.invalid_ip_count += 1
 
-        src_port = validate_port(record.get("src_port"))
-        if "src_port" in record and record["src_port"] is not None and src_port is None:
-            warnings.append("invalid_src_port")
+        spt = validate_port(record.get("src_port"))
+        if "src_port" in record and record["src_port"] is not None and spt is None:
+            wrn.append("invalid_src_port")
             if stats is not None:
                 stats.invalid_port_count += 1
 
-        dest_port = validate_port(record.get("dest_port"))
-        if "dest_port" in record and record["dest_port"] is not None and dest_port is None:
-            warnings.append("invalid_dest_port")
+        dpt = validate_port(record.get("dest_port"))
+        if "dest_port" in record and record["dest_port"] is not None and dpt is None:
+            wrn.append("invalid_dest_port")
             if stats is not None:
                 stats.invalid_port_count += 1
 
-        raw_proto = record.get("proto")
-        if isinstance(raw_proto, str) and raw_proto.strip():
-            proto = raw_proto.strip().upper()
-        elif event_type == "stats":
-            proto = "INTERNAL"
+        rp = record.get("proto")
+        if isinstance(rp, str) and rp.strip():
+            prt = rp.strip().upper()
+        elif et == "stats":
+            prt = "INTERNAL"
         else:
-            proto = "UNKNOWN"
+            prt = "UNKNOWN"
 
-        app_proto = record.get("app_proto")
-        if isinstance(app_proto, str):
-            app_proto = app_proto.strip().lower() or None
-        else:
-            app_proto = None
+        ap = record.get("app_proto")
+        ap = ap.strip().lower() or None if isinstance(ap, str) else None
 
-        raw_flow_id = record.get("flow_id")
-        flow_id = int(raw_flow_id) if isinstance(raw_flow_id, int) and not isinstance(raw_flow_id, bool) else None
+        rfid = record.get("flow_id")
+        fid = int(rfid) if isinstance(rfid, int) and not isinstance(rfid, bool) else None
 
-        extractor = _DETAIL_EXTRACTORS.get(event_type)
-        details = extractor(record) if extractor is not None else {}
+        fn = _EXTRACTORS.get(et)
+        det = fn(record) if fn is not None else {}
 
-        signature = details.get("signature") if event_type == "alert" else None
-        raw_sid = details.get("signature_id") if event_type == "alert" else None
-        signature_id = int(raw_sid) if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
-        category = details.get("category") if event_type == "alert" else None
-        raw_sev = details.get("severity") if event_type == "alert" else None
-        severity = int(raw_sev) if isinstance(raw_sev, int) and not isinstance(raw_sev, bool) else None
+        sig = det.get("signature") if et == "alert" else None
+        rsid = det.get("signature_id") if et == "alert" else None
+        sid = int(rsid) if isinstance(rsid, int) and not isinstance(rsid, bool) else None
+        cat = det.get("category") if et == "alert" else None
+        rsev = det.get("severity") if et == "alert" else None
+        sev = int(rsev) if isinstance(rsev, int) and not isinstance(rsev, bool) else None
 
-        event_id = self._compute_event_id(
-            timestamp_epoch=epoch,
-            event_type=event_type,
-            src_ip=src_ip,
-            src_port=src_port,
-            dest_ip=dest_ip,
-            dest_port=dest_port,
-            proto=proto,
-            flow_id=flow_id,
-            signature_id=signature_id,
-            details=details,
-        )
+        eid = self._hash_id(ep, et, sip, spt, dip, dpt, prt, fid, sid, det)
 
         return NormalizedEvent(
-            event_id=event_id,
+            event_id=eid,
             timestamp=dt,
-            timestamp_epoch=epoch,
-            event_type=event_type,
-            src_ip=src_ip,
-            src_port=src_port,
-            dest_ip=dest_ip,
-            dest_port=dest_port,
-            proto=proto,
-            app_proto=app_proto,
-            flow_id=flow_id,
-            signature=signature,
-            signature_id=signature_id,
-            category=category,
-            severity=severity,
-            details=details,
+            timestamp_epoch=ep,
+            event_type=et,
+            src_ip=sip,
+            src_port=spt,
+            dest_ip=dip,
+            dest_port=dpt,
+            proto=prt,
+            app_proto=ap,
+            flow_id=fid,
+            signature=sig,
+            signature_id=sid,
+            category=cat,
+            severity=sev,
+            details=det,
             raw_evidence=record,
-            warnings=warnings,
+            warnings=wrn,
         )
 
-    def parse_line(
-        self,
-        raw_line: str,
-        stats: Optional[ProcessingStats] = None,
-    ) -> Optional[NormalizedEvent]:
-        """Parse and normalize one raw JSONL line from an EVE file."""
-        line = raw_line.strip()
-        if not line:
+    def parse_line(self, raw_line: str, stats: Optional[ProcessingStats] = None) -> Optional[NormalizedEvent]:
+        ln = raw_line.strip()
+        if not ln:
             if stats is not None:
                 stats.blank_lines += 1
             return None
 
         try:
-            decoded = json.loads(line)
+            obj = json.loads(ln)
         except json.JSONDecodeError:
             if stats is not None:
                 stats.malformed_lines += 1
             return None
 
-        if not isinstance(decoded, dict):
+        if not isinstance(obj, dict):
             if stats is not None:
                 stats.malformed_lines += 1
             return None
 
-        return self.parse_record(decoded, stats=stats)
+        return self.parse_record(obj, stats=stats)
 
     def stream_file(
         self,
@@ -401,35 +358,32 @@ class EveProcessor:
         include_event_types: Optional[Set[str]] = None,
         stats: Optional[ProcessingStats] = None,
     ) -> Iterator[NormalizedEvent]:
-        """Stream NormalizedEvent objects line by line from an EVE JSONL file."""
-        path = Path(eve_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"EVE JSON file not found: {path}")
+        p = Path(eve_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"EVE JSON file not found: {p}")
 
-        local_stats = stats if stats is not None else ProcessingStats()
-        type_counter: Counter[str] = Counter()
-        start_time = time.perf_counter()
+        st = stats if stats is not None else ProcessingStats()
+        cnt: Counter[str] = Counter()
+        t0 = time.perf_counter()
 
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                local_stats.total_lines += 1
-                event = self.parse_line(raw_line, stats=local_stats)
-                if event is None:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                st.total_lines += 1
+                ev = self.parse_line(ln, stats=st)
+                if ev is None:
+                    continue
+                if include_event_types and ev.event_type not in include_event_types:
+                    continue
+                if deduplicate and self._is_dup(ev.event_id):
+                    st.duplicates_skipped += 1
                     continue
 
-                if include_event_types and event.event_type not in include_event_types:
-                    continue
+                st.valid_events += 1
+                cnt[ev.event_type] += 1
+                yield ev
 
-                if deduplicate and self._is_duplicate(event.event_id):
-                    local_stats.duplicates_skipped += 1
-                    continue
-
-                local_stats.valid_events += 1
-                type_counter[event.event_type] += 1
-                yield event
-
-        local_stats.elapsed_seconds = time.perf_counter() - start_time
-        local_stats.event_type_counts = dict(type_counter)
+        st.elapsed_seconds = time.perf_counter() - t0
+        st.event_type_counts = dict(cnt)
 
     def process_file(
         self,
@@ -438,46 +392,31 @@ class EveProcessor:
         deduplicate: bool = True,
         include_event_types: Optional[Set[str]] = None,
     ) -> Tuple[List[NormalizedEvent], ProcessingStats]:
-        """Process an EVE JSONL file into bounded memory and return events + stats."""
-        stats = ProcessingStats()
+        st = ProcessingStats()
         if max_events is not None:
             if max_events < 1:
                 raise ValueError("max_events must be >= 1 when specified")
-            buffer: deque[NormalizedEvent] = deque(maxlen=max_events)
-            for event in self.stream_file(
-                eve_path=eve_path,
-                deduplicate=deduplicate,
-                include_event_types=include_event_types,
-                stats=stats,
-            ):
-                buffer.append(event)
-            return list(buffer), stats
+            buf: deque[NormalizedEvent] = deque(maxlen=max_events)
+            for ev in self.stream_file(eve_path, deduplicate=deduplicate, include_event_types=include_event_types, stats=st):
+                buf.append(ev)
+            return list(buf), st
 
-        events = list(
-            self.stream_file(
-                eve_path=eve_path,
-                deduplicate=deduplicate,
-                include_event_types=include_event_types,
-                stats=stats,
-            )
-        )
-        return events, stats
+        evs = list(self.stream_file(eve_path, deduplicate=deduplicate, include_event_types=include_event_types, stats=st))
+        return evs, st
 
 
 def normalized_event_to_alert(event: NormalizedEvent) -> Optional[StandardAlert]:
-    """Convert a NormalizedEvent of type 'alert' into a StandardAlert."""
     if event.event_type != "alert":
         return None
 
-    sev_int = event.severity if event.severity is not None else 2
-    sev_label, raw_score = _SURICATA_SEVERITY_MAP.get(sev_int, ("medium", 45.0))
-    sig_name = event.signature or "Suricata Signature Alert"
-    category = event.category or "signature-alert"
-
-    alert_id = hashlib.sha256(f"sig:{event.event_id}".encode("utf-8")).hexdigest()[:20]
+    sv_num = event.severity if event.severity is not None else 2
+    sv_lbl, sc = _SEV_MAP.get(sv_num, ("medium", 45.0))
+    sig = event.signature or "Suricata Signature Alert"
+    cat = event.category or "signature-alert"
+    aid = hashlib.sha256(f"sig:{event.event_id}".encode("utf-8")).hexdigest()[:20]
 
     return StandardAlert(
-        alert_id=alert_id,
+        alert_id=aid,
         timestamp=event.timestamp,
         timestamp_epoch=event.timestamp_epoch,
         src_ip=event.src_ip,
@@ -486,13 +425,13 @@ def normalized_event_to_alert(event: NormalizedEvent) -> Optional[StandardAlert]
         dest_port=event.dest_port,
         proto=event.proto,
         detection_method="signature",
-        category=category,
-        signature=sig_name,
+        category=cat,
+        signature=sig,
         signature_id=event.signature_id,
-        severity=sev_label,  # type: ignore[arg-type]
-        raw_severity_score=raw_score,
+        severity=sv_lbl,  # type: ignore[arg-type]
+        raw_severity_score=sc,
         confidence=0.85,
-        description=f"Suricata SID {event.signature_id}: {sig_name}",
+        description=f"Suricata SID {event.signature_id}: {sig}",
         evidence={
             "signature_id": event.signature_id,
             "suricata_severity": event.severity,

@@ -1,5 +1,3 @@
-"""Signature wrapper and custom behavioral detection modules (Phases 2 & 4)."""
-
 from sentinel.detection.behavioral import (
     BehavioralDetector,
     TrafficBaseline,

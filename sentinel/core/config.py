@@ -1,9 +1,3 @@
-"""Centralized configuration and configurable thresholds for SENTINEL.
-
-All paths, detection windows, and scoring weights are defined here rather than
-hardcoded across modules.
-"""
-
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict
@@ -11,40 +5,24 @@ import os
 
 
 def resolve_project_root() -> Path:
-    """Resolve the SENTINEL project root directory.
-
-    Priority:
-    1. SENTINEL_ROOT environment variable (if set).
-    2. Current working directory if it contains 'sentinel/'.
-    3. Default Colab directory '/content/SENTINEL' if it exists.
-    4. Parent of this package directory.
-    """
-    env_root = os.environ.get("SENTINEL_ROOT")
-    if env_root:
-        return Path(env_root).resolve()
-
+    env = os.environ.get("SENTINEL_ROOT")
+    if env:
+        return Path(env).resolve()
     cwd = Path.cwd()
     if (cwd / "sentinel").is_dir():
         return cwd.resolve()
-
-    colab_default = Path("/content/SENTINEL")
-    if colab_default.is_dir():
-        return colab_default.resolve()
-
+    col = Path("/content/SENTINEL")
+    if col.is_dir():
+        return col.resolve()
     return Path(__file__).resolve().parents[2]
 
 
 @dataclass
 class SentinelConfig:
-    """Master configuration object for SENTINEL."""
-
     project_root: Path = field(default_factory=resolve_project_root)
     runtime_dir: Path = field(default_factory=lambda: Path("/tmp/sentinel_runtime"))
-
-    # Suricata paths
     suricata_config_path: Path = Path("/etc/suricata/suricata.yaml")
 
-    # Behavioral detection defaults (used in Phase 4)
     port_scan_unique_ports_threshold: int = 10
     port_scan_window_seconds: int = 10
     connection_burst_count_threshold: int = 20
@@ -57,10 +35,7 @@ class SentinelConfig:
     anomaly_min_flows_threshold: int = 10
     anomaly_one_way_ratio_threshold: float = 0.85
 
-    # Alert correlation defaults (used in Phase 6)
     correlation_window_seconds: int = 300
-
-    # Risk scoring weights: R = 0.35*S + 0.30*B + 0.25*M + 0.10*C (Phase 6)
     risk_weights: Dict[str, float] = field(
         default_factory=lambda: {
             "signature": 0.35,
@@ -69,7 +44,6 @@ class SentinelConfig:
             "context": 0.10,
         }
     )
-    # Configurable initial severity bands (0-29 low, 30-59 medium, 60-79 high, 80-100 critical)
     risk_severity_bands: Dict[str, int] = field(
         default_factory=lambda: {
             "critical_min": 80,
@@ -78,7 +52,6 @@ class SentinelConfig:
         }
     )
 
-    # Bounded in-memory capacities (used in Phase 7)
     max_events_in_memory: int = 10000
     max_alerts_in_memory: int = 2000
     max_incidents_in_memory: int = 1000
@@ -112,8 +85,7 @@ class SentinelConfig:
         return self.runtime_dir / "suricata_logs"
 
     def ensure_directories(self) -> None:
-        """Create required project and temporary runtime directories."""
-        for directory in [
+        for d in [
             self.rules_dir,
             self.sample_data_dir,
             self.models_dir,
@@ -121,4 +93,4 @@ class SentinelConfig:
             self.pcaps_dir,
             self.suricata_logs_dir,
         ]:
-            directory.mkdir(parents=True, exist_ok=True)
+            d.mkdir(parents=True, exist_ok=True)

@@ -1,11 +1,7 @@
-"""Pydantic request and response schemas for the SENTINEL FastAPI backend (Phase 8)."""
-
 from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
-
 from pydantic import BaseModel, ConfigDict, Field
-
 from sentinel.core.schemas import Incident, StandardAlert
 
 

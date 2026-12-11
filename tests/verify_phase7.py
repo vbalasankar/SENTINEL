@@ -1,5 +1,3 @@
-"""Phase 7 verification suite: bounded memory, deduplication, JSONL export/restore, and reset."""
-
 from __future__ import annotations
 
 import json
@@ -19,20 +17,15 @@ from sentinel.core.store import SentinelStore
 
 def run_phase7_verification(work_dir: Path = Path("/tmp/sentinel_runtime/phase7_test")) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
-    cfg = SentinelConfig(
-        max_events_in_memory=50,
-        max_alerts_in_memory=20,
-        max_incidents_in_memory=10,
-    )
-    store = SentinelStore(cfg)
-    base_ts = 1700000100.0
+    cfg = SentinelConfig(max_events_in_memory=50, max_alerts_in_memory=20, max_incidents_in_memory=10)
+    st = SentinelStore(cfg)
+    t0 = 1700000100.0
 
-    # 1. Bounded deque & dedup test for events (insert 120 unique + 10 duplicates into cap=50)
-    events = [
+    evs = [
         NormalizedEvent(
             event_id=f"ev_{i}",
-            timestamp=datetime.fromtimestamp(base_ts + i, tz=timezone.utc),
-            timestamp_epoch=base_ts + i,
+            timestamp=datetime.fromtimestamp(t0 + i, tz=timezone.utc),
+            timestamp_epoch=t0 + i,
             event_type="flow",
             src_ip=f"192.168.1.{(i % 5) + 10}",
             src_port=40000 + i,
@@ -43,18 +36,15 @@ def run_phase7_verification(work_dir: Path = Path("/tmp/sentinel_runtime/phase7_
         )
         for i in range(120)
     ]
-    added_1 = store.add_events(events)
-    added_dup = store.add_events(events[:10])
-    assert added_1 == 120
-    assert added_dup == 0, "Duplicate events should be skipped!"
-    assert len(store.get_events(limit=1000)) == 50, "Event deque must stay bounded at maxlen=50"
+    assert st.add_events(evs) == 120
+    assert st.add_events(evs[:10]) == 0
+    assert len(st.get_events(limit=1000)) == 50
 
-    # 2. Bounded deque & dedup test for alerts (insert 35 alerts into cap=20)
-    alerts = [
+    als = [
         StandardAlert(
             alert_id=f"al_{i}",
-            timestamp=datetime.fromtimestamp(base_ts + i, tz=timezone.utc),
-            timestamp_epoch=base_ts + i,
+            timestamp=datetime.fromtimestamp(t0 + i, tz=timezone.utc),
+            timestamp_epoch=t0 + i,
             src_ip="203.0.113.50",
             dest_ip="192.168.1.10",
             dest_port=22 + i,
@@ -69,13 +59,12 @@ def run_phase7_verification(work_dir: Path = Path("/tmp/sentinel_runtime/phase7_
         )
         for i in range(35)
     ]
-    assert store.add_alerts(alerts) == 35
-    assert store.add_alerts(alerts[:5]) == 0, "Duplicate alerts should be skipped!"
-    assert len(store.get_alerts(limit=1000)) == 20, "Alert deque must stay bounded at maxlen=20"
+    assert st.add_alerts(als) == 35
+    assert st.add_alerts(als[:5]) == 0
+    assert len(st.get_alerts(limit=1000)) == 20
 
-    # 3. Pipeline + JSONL export/restore + incident status/notes update
-    eve_file = work_dir / "sample.eve.json"
-    sample_records = [
+    ef = work_dir / "sample.eve.json"
+    recs = [
         {
             "timestamp": "2023-11-14T22:13:34.800000+0000",
             "flow_id": 9001,
@@ -85,12 +74,7 @@ def run_phase7_verification(work_dir: Path = Path("/tmp/sentinel_runtime/phase7_
             "dest_ip": "192.168.1.10",
             "dest_port": 23,
             "proto": "TCP",
-            "alert": {
-                "signature_id": 9000003,
-                "signature": "SENTINEL Cleartext Telnet Connection Attempt",
-                "category": "policy-violation",
-                "severity": 2,
-            },
+            "alert": {"signature_id": 9000003, "signature": "SENTINEL Cleartext Telnet Connection Attempt", "category": "policy-violation", "severity": 2},
         }
     ] + [
         {
@@ -106,36 +90,29 @@ def run_phase7_verification(work_dir: Path = Path("/tmp/sentinel_runtime/phase7_
         }
         for i in range(15)
     ]
-    eve_file.write_text("\n".join(json.dumps(r) for r in sample_records) + "\n", encoding="utf-8")
+    ef.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
 
-    pipeline = SentinelPipeline(config=cfg)
-    run_result = pipeline.process_eve_file(eve_file)
-    assert run_result["events_added"] == 16
-    assert run_result["incidents_active"] >= 1
+    pip = SentinelPipeline(config=cfg)
+    res = pip.process_eve_file(ef)
+    assert res["events_added"] == 16 and res["incidents_active"] >= 1
 
-    incidents = pipeline.store.get_incidents()
-    target_id = incidents[0].incident_id
-    updated = pipeline.store.update_incident(target_id, status="investigating", note="Confirmed scan probe from TEST-NET-3.")
-    assert updated is not None and updated.status == "investigating" and len(updated.notes) == 1
+    incs = pip.store.get_incidents()
+    iid = incs[0].incident_id
+    upd = pip.store.update_incident(iid, status="investigating", note="Confirmed scan probe from TEST-NET-3.")
+    assert upd is not None and upd.status == "investigating" and len(upd.notes) == 1
 
-    jsonl_path = work_dir / "incidents_snapshot.jsonl"
-    pipeline.store.export_incidents_jsonl(jsonl_path, append=False)
-    assert jsonl_path.is_file()
+    jf = work_dir / "incidents_snapshot.jsonl"
+    pip.store.export_incidents_jsonl(jf, append=False)
+    assert jf.is_file()
 
-    # Restore into a brand new store and verify state fidelity
-    restored_store = SentinelStore(cfg)
-    restored_count = restored_store.restore_incidents_jsonl(jsonl_path)
-    assert restored_count == len(incidents)
-    restored_inc = restored_store.get_incident_by_id(target_id)
-    assert restored_inc is not None and restored_inc.status == "investigating"
+    st2 = SentinelStore(cfg)
+    assert st2.restore_incidents_jsonl(jf) == len(incs)
+    inc2 = st2.get_incident_by_id(iid)
+    assert inc2 is not None and inc2.status == "investigating"
 
-    # 4. Reset verification
-    pipeline.reset()
-    summary_after_reset = pipeline.store.get_summary()
-    assert summary_after_reset["total_events_ingested"] == 0
-    assert summary_after_reset["total_alerts"] == 0
-    assert summary_after_reset["total_incidents"] == 0
-
+    pip.reset()
+    sm = pip.store.get_summary()
+    assert sm["total_events_ingested"] == 0 and sm["total_alerts"] == 0 and sm["total_incidents"] == 0
     print("Phase 7 Acceptance Test PASSED!")
 
 

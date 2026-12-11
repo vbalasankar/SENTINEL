@@ -1,46 +1,37 @@
-"""Standardized Pydantic schemas for SENTINEL events, alerts, and incidents."""
-
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class NormalizedEvent(BaseModel):
-    """Common normalized event schema produced from Suricata EVE JSON records."""
-
     model_config = ConfigDict(extra="forbid")
 
-    event_id: str = Field(..., description="Deterministic SHA-256 fingerprint for deduplication.")
-    timestamp: datetime = Field(..., description="Normalized UTC timestamp.")
-    timestamp_epoch: float = Field(..., description="UTC Unix epoch timestamp in seconds.")
-    event_type: str = Field(..., description="Normalized EVE event type (alert, flow, dns, http, tls, stats, etc.).")
+    event_id: str
+    timestamp: datetime
+    timestamp_epoch: float
+    event_type: str
 
-    src_ip: Optional[str] = Field(default=None, description="Validated source IPv4/IPv6 address.")
-    src_port: Optional[int] = Field(default=None, ge=0, le=65535, description="Validated source port.")
-    dest_ip: Optional[str] = Field(default=None, description="Validated destination IPv4/IPv6 address.")
-    dest_port: Optional[int] = Field(default=None, ge=0, le=65535, description="Validated destination port.")
-    proto: str = Field(default="UNKNOWN", description="Normalized uppercase transport/network protocol.")
-    app_proto: Optional[str] = Field(default=None, description="Detected application protocol if present.")
-    flow_id: Optional[int] = Field(default=None, description="Suricata flow identifier if present.")
+    src_ip: Optional[str] = None
+    src_port: Optional[int] = Field(default=None, ge=0, le=65535)
+    dest_ip: Optional[str] = None
+    dest_port: Optional[int] = Field(default=None, ge=0, le=65535)
+    proto: str = "UNKNOWN"
+    app_proto: Optional[str] = None
+    flow_id: Optional[int] = None
 
-    # Alert-specific promoted attributes (None for non-alert events)
-    signature: Optional[str] = Field(default=None)
-    signature_id: Optional[int] = Field(default=None)
-    category: Optional[str] = Field(default=None)
-    severity: Optional[int] = Field(default=None)
+    signature: Optional[str] = None
+    signature_id: Optional[int] = None
+    category: Optional[str] = None
+    severity: Optional[int] = None
 
-    # Event-type-specific normalized metadata and preserved original record
     details: Dict[str, Any] = Field(default_factory=dict)
     raw_evidence: Dict[str, Any] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
 
 
 class StandardAlert(BaseModel):
-    """Standardized alert schema emitted by signature, behavioral, and ML detectors."""
-
     model_config = ConfigDict(extra="forbid")
 
     alert_id: str
@@ -64,8 +55,6 @@ class StandardAlert(BaseModel):
 
 
 class AuthEvent(BaseModel):
-    """Normalized authentication log record used for brute-force detection."""
-
     model_config = ConfigDict(extra="forbid")
 
     event_id: str
@@ -81,8 +70,6 @@ class AuthEvent(BaseModel):
 
 
 class RiskBreakdown(BaseModel):
-    """Transparent breakdown of the weighted risk score R = 0.35S + 0.30B + 0.25M + 0.10C."""
-
     model_config = ConfigDict(extra="forbid")
 
     signature_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
@@ -102,8 +89,6 @@ class RiskBreakdown(BaseModel):
 
 
 class Incident(BaseModel):
-    """Correlated security incident grouping related alerts within a time window."""
-
     model_config = ConfigDict(extra="forbid")
 
     incident_id: str
