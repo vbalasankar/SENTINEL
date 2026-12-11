@@ -1,0 +1,27 @@
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+
+# OS files
+.DS_Store
+
+# Temporary traffic captures, Suricata logs, and large datasets
+*.pcap
+*.pcapng
+eve.json
+fast.log
+stats.log
+suricata.log
+*.csv
+!sample_data/.gitkeep
+
+# Runtime & model artifacts (keep directory placeholders)
+tmp/
+sentinel_runtime/
+models/*.joblib
+!models/.gitkeep

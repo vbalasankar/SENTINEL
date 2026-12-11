@@ -81,6 +81,7 @@ class SentinelConfig:
     # Bounded in-memory capacities (used in Phase 7)
     max_events_in_memory: int = 10000
     max_alerts_in_memory: int = 2000
+    max_incidents_in_memory: int = 1000
 
     @property
     def rules_dir(self) -> Path:
